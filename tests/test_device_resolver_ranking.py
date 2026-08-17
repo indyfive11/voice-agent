@@ -67,6 +67,72 @@ def test_empty_stays_empty():
     assert config._rank_name_matches([]) == []
 
 
+# --- _rank_name_matches JACK de-preference (EM 2026-08-16) -----------------------------------------
+# The reSpeaker's "… Analog Stereo" node also shows up under the PortAudio JACK host-api; opening a JACK
+# capture device on a pipewire-jack box BLOCKS or SEGFAULTS (even warm), while the same mic via the pulse
+# route streams fine. So among equally-routable nodes, a JACK-hostapi device must rank LAST.
+
+class _FakePyAudioHostApi:
+    """PyAudio double that answers host-api queries, so _rank_name_matches can see which node is JACK."""
+
+    def __init__(self, host_api_by_index):
+        self._ha = host_api_by_index  # {device_index: host_api_name}
+        self._id = {}
+        self._name = {}
+        for nm in host_api_by_index.values():
+            if nm not in self._id:
+                hid = len(self._id)
+                self._id[nm] = hid
+                self._name[hid] = nm
+
+    def get_device_info_by_index(self, i):
+        return {"hostApi": self._id[self._ha[i]]}
+
+    def get_host_api_info_by_index(self, hid):
+        return {"name": self._name[hid]}
+
+
+def test_deprefers_jack_node_below_equally_routable_nonjack():
+    # Identical name + channels, both routable; the JACK one even has the lower index (would win the legacy
+    # tiebreak). The non-JACK (pulse/ALSA) node must still win.
+    matches = [
+        (0, "reSpeaker XVF3800 4-Mic Array Analog Stereo", 4),  # JACK
+        (1, "reSpeaker XVF3800 4-Mic Array Analog Stereo", 4),  # ALSA/pulse
+    ]
+    pa = _FakePyAudioHostApi({0: "JACK Audio Connection Kit", 1: "ALSA"})
+    ranked = config._rank_name_matches(matches, pa)
+    assert ranked[0][0] == 1
+
+
+def test_jack_deprefer_ranks_below_routable_not_above_it():
+    # non_jack sits BELOW routable in the key: a routable JACK node still beats a raw hw: grab (which
+    # contends PipeWire). Locks the tier ordering so the hw: invariant is never inverted.
+    matches = [
+        (0, "reSpeaker Analog Stereo", 4),           # JACK, routable
+        (1, "reSpeaker: USB Audio (hw:4,0)", 2),     # non-JACK but raw hw:
+    ]
+    pa = _FakePyAudioHostApi({0: "JACK Audio Connection Kit", 1: "ALSA"})
+    ranked = config._rank_name_matches(matches, pa)
+    assert ranked[0][0] == 0  # routable dominates; JACK-deprefer only breaks ties AMONG routable nodes
+
+
+def test_sole_jack_match_is_never_dropped():
+    # Only a JACK node matches (the EM reSpeaker reality): still returned, never emptied to a fall-through.
+    matches = [(2, "reSpeaker XVF3800 4-Mic Array Analog Stereo", 4)]
+    pa = _FakePyAudioHostApi({2: "JACK Audio Connection Kit"})
+    ranked = config._rank_name_matches(matches, pa)
+    assert ranked and ranked[0][0] == 2
+
+
+def test_jack_tier_inert_without_pa():
+    # No live PyAudio → host-api unknowable → pure legacy ranking (lowest index wins), JACK tier inert.
+    matches = [
+        (0, "reSpeaker Analog Stereo", 4),
+        (1, "reSpeaker Analog Stereo", 4),
+    ]
+    assert config._rank_name_matches(matches)[0][0] == 0
+
+
 # --- _collect_name_matches (substring + channel-direction filter) ----------------------------------
 
 class _FakePyAudio:

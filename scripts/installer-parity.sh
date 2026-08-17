@@ -25,12 +25,14 @@ IGNORE_FILE=".installer-parity-ignore"
 SCAN_FILES=$(git ls-files '*.py' run.sh bootstrap.sh)
 fail=0
 
-# env-key extraction: os.environ.get("K"| os.getenv("K"| getenv("K"| _env("K"| environ["K"]
-# matches os.environ.get / environ.get / environ.setdefault / os.getenv / getenv / _env( / environ["K"]
-# (prefix-agnostic on environ.* so `from os import environ; environ.get("K")` can't evade the detector).
-# A pathological ALIAS (`from os import environ as e; e.get(...)`) is not followed — no regex can — but a
-# wholesale idiom shift crashes the canary count below its floor and blocks. The canary is that backstop.
-key_re='(environ\.get|environ\.setdefault|getenv|_env)\(['"'"'"][A-Z][A-Z0-9_]{2,}|environ\[['"'"'"][A-Z][A-Z0-9_]{2,}'
+# env-key extraction: os.environ.get("K"| os.getenv("K"| getenv("K"| _env("K"| _env_int("K"| environ["K"]
+# matches os.environ.get / environ.get / environ.setdefault / os.getenv / getenv / _env( / the typed
+# helpers _env_int(/_env_bool(/… (config.py's own accessors — a knob read ONLY via _env_int would otherwise
+# slip the doc-parity check) / environ["K"] (prefix-agnostic on environ.* so `from os import environ;
+# environ.get("K")` can't evade the detector). A pathological ALIAS (`from os import environ as e;
+# e.get(...)`) is not followed — no regex can — but a wholesale idiom shift crashes the canary count below
+# its floor and blocks. The canary is that backstop.
+key_re='(environ\.get|environ\.setdefault|getenv|_env[a-z_]*)\(['"'"'"][A-Z][A-Z0-9_]{2,}|environ\[['"'"'"][A-Z][A-Z0-9_]{2,}'
 extract_keys() { grep -hoE "$key_re" 2>/dev/null | grep -oE '[A-Z][A-Z0-9_]{2,}$'; }
 
 # ---- documented + ignored sets ----

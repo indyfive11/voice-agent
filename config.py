@@ -419,7 +419,7 @@ def _collect_name_matches(pa, name: str, *, want_output: bool) -> list[tuple[int
     return out
 
 
-def _rank_name_matches(matches: list[tuple[int, str, int]]) -> list[tuple[int, str, int]]:
+def _rank_name_matches(matches: list[tuple[int, str, int]], pa=None) -> list[tuple[int, str, int]]:
     """Rank name-matched devices best-first so "the match" is the ROUTABLE node, not merely the first.
 
     A bare substring pin (e.g. ``reSpeaker``) can hit BOTH the PipeWire/pulse-backed node
@@ -431,18 +431,37 @@ def _rank_name_matches(matches: list[tuple[int, str, int]]) -> list[tuple[int, s
     sorts the raw node first would deterministically lock onto the stalling device. So we RANK:
       1. prefer a PipeWire/pulse-routed node over a raw ``hw:``/``plughw:`` grab — the real discriminator
          is card ownership (does PipeWire already hold it), not channel count,
-      2. then most channels (a proxy that also favors the full array node),
-      3. then lowest index (stable, deterministic tiebreak).
+      2. among equally-routable nodes, DE-PREFER a JACK-hostapi device — on a pipewire-jack box the
+         PortAudio JACK path opening a capture device BLOCKS (~600s at cold boot, when the jack graph
+         driver isn't up) or SEGFAULTS even warm (EM 2026-08-16 deep-probe: "reSpeaker … Analog Stereo"
+         resolves to a JACK node that blocks/crashes on open while the SAME mic via the ``pulse`` bridge
+         opens in ~14ms and streams; the JACK ``os._exit`` probe then crash-looped the service). The
+         same-named ``pulse``/``pipewire`` ALSA-hostapi node is always the safe one, so rank JACK last,
+      3. then most channels (a proxy that also favors the full array node),
+      4. then lowest index (stable, deterministic tiebreak).
     This is a RANKING that always returns the best AVAILABLE match — on a bare-ALSA box whose ONLY match
-    is a ``hw:`` node, that node still wins (never filtered to empty → never a surprise fall-through to
-    the OS default; a single-match install behaves exactly as before). Returns [] when there are none.
+    is a ``hw:`` node (or a box whose ONLY match is a JACK node), that node still wins (never filtered to
+    empty → never a surprise fall-through to the OS default; a single-match install behaves exactly as
+    before). ``pa`` (a live PyAudio) is needed to read each device's host-api; when omitted the JACK tier
+    is inert (pure ranking, used by unit tests). Returns [] when there are none.
     """
-    def _key(m: tuple[int, str, int]) -> tuple[int, int, int]:
+    def _is_jack(idx: int) -> bool:
+        # A JACK-hostapi capture device blocks/crashes on open on a pipewire-jack box — de-prefer it.
+        if pa is None:
+            return False
+        try:
+            ha = pa.get_host_api_info_by_index(pa.get_device_info_by_index(idx)["hostApi"])["name"]
+            return "jack" in str(ha).lower()
+        except Exception:  # fake/partial PyAudio (tests) or missing host-api info → treat as non-JACK
+            return False
+
+    def _key(m: tuple[int, str, int]) -> tuple[int, int, int, int]:
         idx, nm, chans = m
         nlow = nm.lower()
         # "hw:" covers "(hw:N,M)" and "plughw:" — both are direct-ALSA grabs that bypass PipeWire.
         routable = 0 if "hw:" in nlow else 1
-        return (routable, chans, -idx)  # higher is better; -idx → lower index wins the final tie
+        non_jack = 0 if _is_jack(idx) else 1  # ranked BELOW routable: only breaks ties among routable nodes
+        return (routable, non_jack, chans, -idx)  # higher is better; -idx → lower index wins the final tie
 
     return sorted(matches, key=_key, reverse=True)
 
@@ -467,7 +486,7 @@ def _resolve_device_index(name: str | None, *, want_output: bool) -> int | None:
     kind = "output" if want_output else "input"
     pa = pyaudio.PyAudio()
     try:
-        matches = _rank_name_matches(_collect_name_matches(pa, name, want_output=want_output))
+        matches = _rank_name_matches(_collect_name_matches(pa, name, want_output=want_output), pa)
         if not matches:
             logger.warning(f"Audio: no {kind} device matched name~={name!r}; using system default.")
             return None
@@ -478,6 +497,19 @@ def _resolve_device_index(name: str | None, *, want_output: bool) -> int | None:
                         f"→ picked [{best_i}] {best_n}")
         else:
             logger.info(f"Audio: matched {kind} name~={name!r} → [{best_i}] {best_n}")
+        # A JACK-hostapi capture device blocks/crashes on open on a pipewire-jack box (EM 2026-08-16); if we
+        # had to settle for one (no non-JACK match existed), say so loudly — the pulse route is the cure.
+        if not want_output:
+            try:
+                ha = pa.get_host_api_info_by_index(pa.get_device_info_by_index(best_i)["hostApi"])["name"]
+                if "jack" in str(ha).lower():
+                    logger.warning(
+                        f"Audio: input [{best_i}] {best_n!r} is a JACK-hostapi device — PortAudio's JACK "
+                        f"open can block/crash on a pipewire-jack box. Prefer the pulse route "
+                        f"(AUDIO_INPUT_DEVICE_NAME=pulse) with the mic set as the WirePlumber default source."
+                    )
+            except Exception:  # pragma: no cover - diagnostic only
+                pass
         return best_i
     finally:
         pa.terminate()
@@ -520,9 +552,9 @@ def _resolve_device_index_stable(
     def _match_once() -> tuple[int | None, str | None]:
         pa = pyaudio.PyAudio()
         try:
-            # Rank each fresh enumeration (prefer the pulse node over a raw hw: alias) and settle on the
-            # best-ranked index, so settle-wait converges to the CORRECT device, not merely a stable one.
-            matches = _rank_name_matches(_collect_name_matches(pa, name, want_output=want_output))
+            # Rank each fresh enumeration (prefer the pulse node over a raw hw: alias / JACK node) and settle
+            # on the best-ranked index, so settle-wait converges to the CORRECT device, not merely a stable one.
+            matches = _rank_name_matches(_collect_name_matches(pa, name, want_output=want_output), pa)
             if matches:
                 return matches[0][0], matches[0][1]
         finally:
@@ -786,6 +818,108 @@ async def wait_for_aec_mic() -> bool:
     return await wait_for_input_device(_env("AUDIO_INPUT_DEVICE_NAME"), timeout=timeout)
 
 
+def probe_input_open_ready(
+    idx: int, *, channels: int, rate: int, per_attempt_secs: float, deadline_secs: float
+) -> bool:
+    """Prove the resolved input device can be OPENED — in a throwaway thread — BEFORE pipecat opens it
+    on the event loop, so a cold-boot JACK-graph block can't freeze the whole loop for minutes.
+
+    ROOT CAUSE (2026-08-15, EM): AUDIO_INPUT_DEVICE_NAME=reSpeaker resolves to a PortAudio JACK-hostapi
+    device (the only input-capable match; the ALSA hw: alias reports 0 input channels). pipecat's
+    LocalAudioInputTransport.start() runs a SYNCHRONOUS pyaudio.open() on the asyncio loop; at cold boot
+    the pipewire-jack graph driver isn't running yet, so PortAudio's JACK path blocks on a HARDCODED
+    ~600s pthread_cond_timedwait (pa_jack.c) → the loop freezes 99-1200s → Aria is deaf until a restart.
+    The C call cannot be interrupted, so we open+close the device in a DAEMON thread under a short
+    per-attempt timeout: if it blocks we abandon that thread (it exits harmlessly when the C call finally
+    returns) and RETRY with a fresh PyAudio until an attempt succeeds (pipewire-jack now ready) or
+    ``deadline_secs`` elapses. A probe open that succeeds also warms the graph, so pipecat's real open right
+    after is fast. Portable: on any box whose mic opens instantly the first attempt returns in ~ms; a box
+    with no JACK never hits the block. Never blocks the caller longer than ~deadline_secs (+ one attempt).
+
+    Returns True if proven-openable, False if the deadline elapsed (caller should exit for a clean systemd
+    restart rather than let pipecat freeze the loop).
+    """
+    if per_attempt_secs <= 0 or idx is None:
+        return True  # disabled = no-op = legacy behavior; never construct PyAudio / touch the device
+
+    import time as _time
+
+    import pyaudio  # function-local, matching this module's convention (see _resolve_device_index etc.)
+
+    num_frames = int(rate / 100) * 2  # 20ms — mirrors _open_input_stream
+    deadline = _time.monotonic() + max(0.0, deadline_secs)
+    attempt = 0
+    while True:
+        attempt += 1
+        outcome: dict = {}
+
+        def _try(_out=outcome):  # bind THIS attempt's dict so a leaked thread never writes a later one's
+            pa = st = None
+            try:
+                pa = pyaudio.PyAudio()
+                st = pa.open(
+                    format=pa.get_format_from_width(2),
+                    channels=channels,
+                    rate=rate,
+                    frames_per_buffer=num_frames,
+                    input=True,
+                    input_device_index=idx,
+                )
+                _out["ok"] = True
+            except Exception as e:  # noqa: BLE001 — any open failure = not-ready, retry
+                _out["err"] = e
+            finally:
+                try:
+                    if st is not None:
+                        st.stop_stream()
+                        st.close()
+                finally:
+                    if pa is not None:
+                        pa.terminate()
+
+        t = threading.Thread(target=_try, name=f"input-open-probe-{attempt}", daemon=True)
+        t.start()
+        t.join(timeout=per_attempt_secs)
+        if outcome.get("ok"):
+            logger.info(f"Audio input open-probe: device [{idx}] openable on attempt {attempt} — proceeding.")
+            return True
+        if t.is_alive():
+            logger.warning(
+                f"Audio input open-probe #{attempt}: open on [{idx}] blocked >{per_attempt_secs:.0f}s "
+                f"(pipewire-jack graph not ready?) — abandoning that thread, retrying."
+            )
+        else:
+            logger.warning(
+                f"Audio input open-probe #{attempt}: open on [{idx}] failed ({outcome.get('err')!r}) — retrying."
+            )
+        if _time.monotonic() >= deadline:
+            logger.error(
+                f"Audio input open-probe: [{idx}] not openable within {deadline_secs:.0f}s ({attempt} attempts)."
+            )
+            return False
+        _time.sleep(0.5)
+
+
+def build_output_warmup_frame():
+    """Return an OutputAudioRawFrame of AUDIO_OUTPUT_WARMUP_MS silence to prime/resume a suspended output
+    sink before the first speech (ROOT-2, 2026-08-15), or None when disabled.
+
+    The default output sink (e.g. a digital S/PDIF/IEC958) idle-suspends and comes up SUSPENDED at boot; the
+    first real TTS then lands inaudible (sink not resumed) or catches the ~1s clock-relock underrun as a
+    broken-record replay. Feeding a short silence through the agent's OWN output stream resumes the sink and
+    relocks the clock DURING the silence. App-scoped: only our own stream — never the user's default-sink
+    volume/mute or global suspend policy. AUDIO_OUTPUT_WARMUP_MS unset/0 → None → no-op (today's behavior)."""
+    ms = _env_int("AUDIO_OUTPUT_WARMUP_MS") or 0
+    if ms <= 0:
+        return None
+    from pipecat.frames.frames import OutputAudioRawFrame
+
+    rate = _env_int("AUDIO_OUTPUT_SAMPLE_RATE") or 24000  # Kokoro emit-rate
+    ch = _env_int("AUDIO_OUTPUT_CHANNELS") or 1
+    audio = b"\x00" * (int(rate * ms / 1000) * ch * 2)  # s16 silence
+    return OutputAudioRawFrame(audio=audio, sample_rate=rate, num_channels=ch)
+
+
 def build_transport():
     """LocalAudioTransport bound to the mic/speaker (PipeWire via PyAudio).
 
@@ -843,6 +977,28 @@ def build_transport():
         out_kwargs["audio_out_channels"] = out_channels
     if out_kwargs:
         logger.info(f"Audio output: pinned {out_kwargs} (fixed-rate device; must match Kokoro emit_rate).")
+    # Cold-boot JACK-open guard (2026-08-15): prove the resolved mic actually OPENS before pipecat opens it
+    # synchronously on the event loop — a JACK-hostapi device blocks ~600s at cold boot (pipewire-jack graph
+    # not yet up) and freezes the loop → boot deafness until a manual restart. See probe_input_open_ready.
+    # AUDIO_INPUT_OPEN_TIMEOUT_SECS=0 (default) disables the probe = byte-identical to legacy behavior; the
+    # retry deadline reuses AUDIO_INPUT_WAIT_SECS. On deadline-exhaust we exit for a clean systemd restart
+    # (the graph is almost always ready by the restart) rather than hand pipecat a device that will freeze it.
+    probe_secs = float(_env("AUDIO_INPUT_OPEN_TIMEOUT_SECS", "0") or 0)
+    if probe_secs > 0 and in_idx is not None:
+        deadline = float(_env("AUDIO_INPUT_WAIT_SECS", "60") or 60)
+        # channels=1 mirrors what pipecat actually opens: build_transport never sets audio_in_channels,
+        # so LocalAudioTransportParams keeps pipecat's default (1). The probe MUST match the real open so
+        # it can't succeed/fail on a config pipecat never uses — if build_transport ever pins channels,
+        # thread that same value here too.
+        if not probe_input_open_ready(
+            in_idx, channels=1, rate=capture_rate,
+            per_attempt_secs=probe_secs, deadline_secs=deadline,
+        ):
+            logger.error(
+                "Audio input open-probe failed within the deadline — exiting for a clean systemd restart. "
+                "Set AUDIO_INPUT_OPEN_TIMEOUT_SECS=0 to disable this guard."
+            )
+            os._exit(1)
     return LocalAudioTransport(
         LocalAudioTransportParams(
             audio_in_enabled=True,

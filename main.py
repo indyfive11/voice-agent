@@ -631,6 +631,21 @@ async def run() -> None:
                 + (" INTERRUPTED" if was_interrupted else "")
             )
 
+    # Output sink warm-up prime (2026-08-15, ROOT-2): the default output sink (e.g. EM's IEC958 S/PDIF)
+    # idle-suspends and comes up SUSPENDED at boot; the first real TTS then either lands inaudible (sink not
+    # resumed) or catches the ~1s clock-relock underrun as a broken-record replay. Push a short silence
+    # through Aria's OWN output stream first: feeding it resumes the sink and relocks the S/PDIF clock DURING
+    # the silence, so the first TTS is clean. App-scoped (only our own stream — never the user's default-sink
+    # volume/mute or global suspend policy). AUDIO_OUTPUT_WARMUP_MS=0 (default) = no-op = today's behavior;
+    # a box with no idle-suspend / no S-PDIF just plays harmless leading silence (or 0 = nothing).
+    _warmup = config.build_output_warmup_frame()
+    if _warmup is not None:
+        logger.info(
+            f"Audio output warm-up: priming the sink with {os.environ.get('AUDIO_OUTPUT_WARMUP_MS')}ms "
+            f"silence ({_warmup.sample_rate}Hz x{_warmup.num_channels}) before first speech."
+        )
+        await worker.queue_frames([_warmup])
+
     # Optional spoken greeting on start (confirms the TTS path end-to-end). GREET_ON_START=0
     # to disable. Uses a transient developer message — only meaningful for a raw-LLM brain;
     # an external brain (BRAIN=gabagent) consumes the latest *user* utterance, so skip it there
