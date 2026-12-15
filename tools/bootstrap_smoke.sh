@@ -17,8 +17,8 @@ cd "$(git rev-parse --show-toplevel)"
 FULL=0
 [[ "${1:-}" == "--full" ]] && FULL=1
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+work="$(mktemp -d)" || { return 2 2>/dev/null; exit 2; }
+trap 'rm -rf "${work:?}"' EXIT
 echo "smoke: materialising the git-TRACKED tree (satellite deploy = git ls-files; untracked files do NOT"
 echo "       ship — exactly the New-Module trap) -> $work"
 # Working content of every tracked file, modes preserved (matches the satellite git-ls-files deploy AND a
